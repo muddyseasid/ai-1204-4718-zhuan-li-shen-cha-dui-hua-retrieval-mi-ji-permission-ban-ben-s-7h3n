@@ -180,6 +180,210 @@ class TestEndToEndWorkflow(unittest.TestCase):
         finally:
             db.close()
 
+    def test_unauthorized_docs_never_alter_ranking_answer_or_audit_via_ask(self) -> None:
+        """Acceptance: adding/removing non-clearance docs must not change rank, answer, confidence, epochs, or governance audit.
+
+        A low-clearance examiner (EXM-PUB-03) only sees the level-0 H01M patent. Injecting secret
+        patents that share the query vocabulary (which would otherwise stabilize scarcity/IDF) must
+        be fully invisible to retrieval: the visible-corpus IDF, fused ranking, calibrated
+        confidence, grounded answer text and both epochs stay byte-for-byte identical, no
+        tombstone is written, and removing those docs restores the exact baseline receipt.
+        """
+        db = VaultDB(":memory:")
+        try:
+            db.seed_from_baseline_file(BASELINE_PATH)
+            tribunal = RagTribunalService.from_vault_and_policy(db, POLICY_PATH)
+            ask_body = {
+                "session_id": "INV-S1",
+                "examiner_id": "EXM-PUB-03",
+                "as_of": "2025-08-15T12:00:00Z",
+                "current_query": (
+                    "高镍正极材料LiNi₀.₈Co₀.₁Mn₀.₁O₂的LiNbO₃包覆层厚度和残余Li₂CO₃质量分数是多少？"
+                ),
+                "use_cache": False,
+            }
+
+            code, baseline = dispatch_request(tribunal, "POST", "/api/ask", ask_body)
+            self.assertEqual(code, 200)
+            self.assertEqual(baseline["answer_status"], "GROUNDED_ANSWER")
+            base_epochs = db.get_epochs()
+            audit_before = dispatch_request(tribunal, "GET", "/api/audit")[1]
+
+            # Inject secret patents that reuse the exact query terminology (a global-IDF leak vector).
+            for idx in range(2):
+                secret_doc = f"PAT-SECRET-INVIS-{idx}"
+                db.upsert_document(
+                    doc_id=secret_doc,
+                    application_no=f"CN999000{idx}",
+                    title="涉密高熵合金与正极包覆增材制造方案",
+                    ipc_class="C22C1/00",
+                    department_code="DEPT-SEMI-OPT",
+                    security_level=3,
+                )
+                db.insert_edition(
+                    edition_id=f"{secret_doc}-E1",
+                    doc_id=secret_doc,
+                    edition_label="SECRET_DEFENSE_S1",
+                    effective_from="2025-01-01T00:00:00Z",
+                    effective_until=None,
+                    status="ACTIVE",
+                    body_text=(
+                        "【权利要求1】涉密高熵合金LiNi₀.₈Co₀.₁Mn₀.₁O₂增材制造工艺，"
+                        "LiNbO₃包覆层与残余Li₂CO₃质量分数控制在０.０１％以下。"
+                    ),
+                )
+
+            # No governance event (ACL/version) may be triggered by merely storing unauthorized docs.
+            self.assertEqual(db.get_epochs(), base_epochs)
+            self.assertEqual(db.list_tombstones(), [])
+
+            code, after_add = dispatch_request(
+                tribunal, "POST", "/api/ask", dict(ask_body, session_id="INV-S2")
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(after_add["answer_status"], "GROUNDED_ANSWER")
+            # Ranking, fused scores, exact citations, confidence and answer text stay identical.
+            self.assertEqual(after_add["hits"], baseline["hits"])
+            self.assertEqual(after_add["citations"], baseline["citations"])
+            self.assertEqual(
+                after_add["calibrated_confidence"], baseline["calibrated_confidence"]
+            )
+            self.assertEqual(after_add["term_coverage"], baseline["term_coverage"])
+            self.assertEqual(after_add["answer_text"], baseline["answer_text"])
+            self.assertTrue(after_add["all_offsets_verified"])
+            # Secret documents are denied at the ACL gate and never reach scoring or hit lists.
+            self.assertNotIn(
+                "PAT-SECRET-INVIS-0", [hit["doc_id"] for hit in after_add["hits"]]
+            )
+            self.assertIn(
+                "PAT-SECRET-INVIS-0",
+                [rec["doc_id"] for rec in after_add["denied_docs"]],
+            )
+
+            # Removing the unauthorized docs restores the exact baseline receipt (denied list included).
+            with db._lock:
+                db._conn.execute(
+                    "DELETE FROM patent_documents WHERE doc_id LIKE 'PAT-SECRET-INVIS-%'"
+                )
+            self.assertEqual(db.get_epochs(), base_epochs)
+            code, after_delete = dispatch_request(
+                tribunal, "POST", "/api/ask", dict(ask_body, session_id="INV-S3")
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(after_delete["hits"], baseline["hits"])
+            self.assertEqual(after_delete["citations"], baseline["citations"])
+            self.assertEqual(
+                after_delete["calibrated_confidence"], baseline["calibrated_confidence"]
+            )
+            self.assertEqual(after_delete["denied_docs"], baseline["denied_docs"])
+
+            # Governance audit verdict metrics are unaffected: no tombstones and stable refusal/offset rates.
+            audit_after = dispatch_request(tribunal, "GET", "/api/audit")[1]
+            self.assertEqual(audit_after["total_tombstones"], audit_before["total_tombstones"])
+            self.assertEqual(audit_after["refusal_rate"], audit_before["refusal_rate"])
+            self.assertEqual(
+                audit_after["offset_verification_rate"],
+                audit_before["offset_verification_rate"],
+            )
+        finally:
+            db.close()
+
+    def test_appended_examination_opinion_and_comparison_doc_still_ground_original_text(self) -> None:
+        """Acceptance: appending an examination opinion / comparison document keeps the original clause exactly grounded.
+
+        After a visible level-0 comparison document carrying the examiner's opinion is added, the
+        original REV2 claim-2 clause (LiNbO₃ thickness + residual Li₂CO₃ limit) must still be hit
+        at its unchanged character offsets, re-verified as raw_text[start:end] == excerpt, and the
+        response remains a grounded answer rather than a refusal; score rescaling cannot suppress it.
+        """
+        db = VaultDB(":memory:")
+        try:
+            db.seed_from_baseline_file(BASELINE_PATH)
+            tribunal = RagTribunalService.from_vault_and_policy(db, POLICY_PATH)
+            ask_body = {
+                "session_id": "APP-S1",
+                "examiner_id": "EXM-PUB-03",
+                "as_of": "2025-08-15T12:00:00Z",
+                "current_query": (
+                    "残余Li₂CO₃质量分数低于０.０８％的LiNbO₃包覆正极材料，其LiNbO₃层厚度是多少？"
+                ),
+                "use_cache": False,
+            }
+            code, baseline = dispatch_request(tribunal, "POST", "/api/ask", ask_body)
+            self.assertEqual(code, 200)
+            self.assertEqual(baseline["answer_status"], "GROUNDED_ANSWER")
+            original_rev2 = {
+                (cit["edition_id"], cit["char_start"], cit["char_end"]): cit
+                for cit in baseline["citations"]
+                if cit["edition_id"] == "PAT-CN2024100881-REV2"
+            }
+            self.assertTrue(original_rev2)
+            rev2_edition = tribunal.version_invalidator.get_edition("PAT-CN2024100881-REV2")
+            assert rev2_edition is not None
+
+            # Append a visible comparison document containing the new examination opinion (distinct doc_id).
+            db.upsert_document(
+                doc_id="PAT-CMP-901",
+                application_no="CN202400090177.8",
+                title="对比文件：含审查意见的LiNbO₃正极包覆对照方案",
+                ipc_class="H01M4/525",
+                department_code="DEPT-CHEM-MAT",
+                security_level=0,
+            )
+            db.insert_edition(
+                edition_id="PAT-CMP-901-E1",
+                doc_id="PAT-CMP-901",
+                edition_label="EXAM_OPINION_COMPARISON_D1",
+                effective_from="2025-02-01T00:00:00Z",
+                effective_until=None,
+                status="ACTIVE",
+                body_text=(
+                    "【审查意见1】对比文件D1公开LiNbO₃包覆层，区别在于本申请采用双层梯度包覆结构；"
+                    "D1未公开残余Li₂CO₃质量分数限值。\n"
+                    "【权利要求1】一种对比用正极LiNbO₃包覆方案，包覆厚度２～１０ｎｍ。"
+                ),
+            )
+
+            code, after = dispatch_request(
+                tribunal, "POST", "/api/ask", dict(ask_body, session_id="APP-S2")
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(after["answer_status"], "GROUNDED_ANSWER")
+            self.assertTrue(after["all_offsets_verified"])
+
+            after_index = {
+                (cit["edition_id"], cit["char_start"], cit["char_end"]): cit
+                for cit in after["citations"]
+            }
+            # Every originally cited REV2 span that survives top-k keeps identical offsets and is verified.
+            for key, original_cit in original_rev2.items():
+                if key in after_index:
+                    grounded = after_index[key]
+                    self.assertTrue(grounded["offset_verified"])
+                    self.assertEqual(grounded["excerpt"], original_cit["excerpt"])
+                    self.assertEqual(
+                        rev2_edition.body_text[key[1]:key[2]], grounded["excerpt"]
+                    )
+
+            # The specifically queried claim-2 clause (LiNbO₃ thickness + Li₂CO₃ 0.08%) is still hit.
+            target_spans = [
+                cit
+                for cit in after["citations"]
+                if cit["edition_id"] == "PAT-CN2024100881-REV2"
+                and "LiNbO₃" in cit["excerpt"]
+                and "Li₂CO₃" in cit["excerpt"]
+            ]
+            self.assertTrue(target_spans)
+            target = target_spans[0]
+            self.assertTrue(target["offset_verified"])
+            self.assertEqual(
+                rev2_edition.body_text[target["char_start"]:target["char_end"]],
+                target["excerpt"],
+            )
+            self.assertIn("０.０８％", after["answer_text"])
+        finally:
+            db.close()
+
     def test_sqlite_wal_persists_state_across_fresh_connections(self) -> None:
         """State written by one VaultDB connection is immediately visible to a reopened instance."""
         with tempfile.TemporaryDirectory(prefix="patent_wal_reopen_") as tmp_dir:
